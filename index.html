@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#1a3a6b">
+<link rel="manifest" href="manifest.json">
+<title>ラックカート スキャナー</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  body { font-family: "Hiragino Sans", "Meiryo", sans-serif; background: #111; color: #fff;
+         min-height: 100vh; display: flex; flex-direction: column; }
+  header { background: #1a3a6b; padding: 10px 14px; font-size: 17px; font-weight: bold; }
+  .controls { padding: 10px; display: flex; gap: 8px; background: #1c1c1e; }
+  .controls input {
+    flex: 1; font-size: 18px; padding: 10px 12px; border-radius: 8px;
+    border: 1px solid #555; background: #2c2c2e; color: #fff;
+  }
+  .controls button {
+    font-size: 17px; padding: 10px 18px; border: none; border-radius: 8px;
+    background: #1a6bb5; color: #fff; font-weight: bold;
+  }
+  .controls button.stop { background: #8e2e2e; }
+  #found-banner {
+    display: none; background: #d21f1f; color: #fff; text-align: center;
+    font-size: 22px; font-weight: bold; padding: 10px;
+  }
+  #found-banner.show { display: block; animation: blink 0.8s infinite; }
+  @keyframes blink { 50% { background: #7a0f0f; } }
+  #stage { position: relative; flex: 1; background: #000; overflow: hidden; }
+  #cv { width: 100%; height: 100%; object-fit: contain; display: block; }
+  #hint { position: absolute; top: 50%; left: 0; right: 0; text-align: center;
+          color: #aaa; font-size: 16px; padding: 0 20px; }
+  footer { background: #1c1c1e; padding: 8px 14px; font-size: 14px; color: #bbb;
+           min-height: 38px; }
+  footer b { color: #4cd964; }
+</style>
+</head>
+<body>
+<header>ラックカート スキャナー（iPhone版）</header>
+<div class="controls">
+  <input id="q" type="text" placeholder="製造番号（部分一致可）" autocomplete="off">
+  <button id="btn">開始</button>
+</div>
+<div id="found-banner">🎯 発見！ <span id="found-name"></span></div>
+<div id="stage">
+  <canvas id="cv"></canvas>
+  <div id="hint">製造番号を入力して「開始」を押すと<br>カメラが起動します</div>
+</div>
+<footer id="status">待機中</footer>
+
+<script src="lib/cv.js"></script>
+<script src="lib/aruco.js"></script>
+<script src="lib/aruco_4x4_1000.js"></script>
+<script src="master.js"></script>
+<script>
+const canvas = document.getElementById('cv');
+const ctx = canvas.getContext('2d', { willReadFrequently: false });
+const statusEl = document.getElementById('status');
+const banner = document.getElementById('found-banner');
+const foundName = document.getElementById('found-name');
+const hint = document.getElementById('hint');
+const btn = document.getElementById('btn');
+const qInput = document.getElementById('q');
+
+const detector = new AR.Detector({ dictionaryName: 'ARUCO_4X4_1000', maxHammingDistance: 1 });
+const DETECT_W = 800;
+const detCanvas = document.createElement('canvas');
+const detCtx = detCanvas.getContext('2d', { willReadFrequently: true });
+
+let video = null, stream = null, running = false;
+let targetId = null, targetSeizo = null;
+let lastBeep = 0, audioCtx = null;
+
+function beep() {
+  const now = Date.now();
+  if (now - lastBeep < 1500) return;
+  lastBeep = now;
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    [0, 0.2].forEach(t => {
+      const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.connect(g); g.connect(audioCtx.destination);
+      o.frequency.value = 1200;
+      g.gain.setValueAtTime(0.4, audioCtx.currentTime + t);
+      g.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + t + 0.15);
+      o.start(audioCtx.currentTime + t); o.stop(audioCtx.currentTime + t + 0.16);
+    });
+  } catch (e) {}
+}
+
+function resolveTarget() {
+  const q = qInput.value.trim().toUpperCase();
+  targetId = null; targetSeizo = null;
+  if (!q) return;
+  for (const [id, info] of Object.entries(MASTER)) {
+    if (info.seizo.toUpperCase().includes(q)) {
+      targetId = parseInt(id); targetSeizo = info.seizo;
+      return;
+    }
+  }
+}
+
+function drawMarker(m, scale, isTarget) {
+  const pts = m.corners.map(c => ({ x: c.x * scale, y: c.y * scale }));
+  ctx.beginPath();
+  pts.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y));
+  ctx.closePath();
+  ctx.lineWidth = isTarget ? 10 : 3;
+  ctx.strokeStyle = isTarget ? '#ff2020' : 'rgba(60,220,100,0.8)';
+  ctx.stroke();
+  const info = MASTER[m.id];
+  const label = info ? info.seizo : 'ID:' + m.id;
+  ctx.font = (isTarget ? 'bold 34px' : '20px') + ' sans-serif';
+  const tw = ctx.measureText(label).width;
+  const tx = pts[0].x, ty = Math.max(pts[0].y - 10, isTarget ? 40 : 24);
+  ctx.fillStyle = isTarget ? '#d21f1f' : 'rgba(20,120,60,0.75)';
+  ctx.fillRect(tx - 4, ty - (isTarget ? 34 : 20), tw + 14, isTarget ? 42 : 26);
+  ctx.fillStyle = '#fff';
+  ctx.fillText(label, tx + 3, ty);
+}
+
+function processFrame() {
+  if (!running) return;
+  if (video.readyState >= 2) {
+    const vw = video.videoWidth, vh = video.videoHeight;
+    if (canvas.width !== vw) { canvas.width = vw; canvas.height = vh; }
+    ctx.drawImage(video, 0, 0, vw, vh);
+
+    const scale = vw > DETECT_W ? DETECT_W / vw : 1;
+    const dw = Math.round(vw * scale), dh = Math.round(vh * scale);
+    if (detCanvas.width !== dw) { detCanvas.width = dw; detCanvas.height = dh; }
+    detCtx.drawImage(video, 0, 0, dw, dh);
+    let markers = [];
+    try { markers = detector.detect(detCtx.getImageData(0, 0, dw, dh)); } catch (e) {}
+
+    let targetVisible = false;
+    const visible = [];
+    for (const m of markers) {
+      const isTarget = targetId !== null && m.id === targetId;
+      if (isTarget) targetVisible = true;
+      drawMarker(m, 1 / scale, isTarget);
+      const info = MASTER[m.id];
+      visible.push(info ? info.seizo : 'ID:' + m.id);
+    }
+
+    if (targetVisible) {
+      banner.classList.add('show');
+      foundName.textContent = targetSeizo;
+      beep();
+    } else {
+      banner.classList.remove('show');
+    }
+    statusEl.innerHTML = (targetSeizo
+        ? `対象: <b>${targetSeizo}</b> ／ ` : '対象未指定 ／ ')
+      + (visible.length ? '見えている: ' + visible.join('、') : 'マーカーなし');
+  }
+  requestAnimationFrame(processFrame);
+}
+
+async function start() {
+  resolveTarget();
+  if (qInput.value.trim() && targetId === null) {
+    alert('その製造番号は台帳 (master.js) にありません。');
+    return;
+  }
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' },
+               width: { ideal: 1920 }, height: { ideal: 1080 } },
+      audio: false
+    });
+  } catch (e) {
+    alert('カメラを起動できません: ' + e.message +
+          '\n(HTTPS でアクセスしているか確認してください)');
+    return;
+  }
+  video = document.createElement('video');
+  video.playsInline = true; video.muted = true;
+  video.srcObject = stream;
+  await video.play();
+  running = true;
+  hint.style.display = 'none';
+  btn.textContent = '停止';
+  btn.classList.add('stop');
+  beep();               /* ユーザー操作直後に AudioContext を有効化 */
+  lastBeep = 0;
+  requestAnimationFrame(processFrame);
+}
+
+function stop() {
+  running = false;
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null; video = null;
+  banner.classList.remove('show');
+  btn.textContent = '開始';
+  btn.classList.remove('stop');
+  statusEl.textContent = '待機中';
+  hint.style.display = 'block';
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+}
+
+btn.addEventListener('click', () => running ? stop() : start());
+qInput.addEventListener('change', resolveTarget);
+
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+}
+
+/* 自動テスト用フック: 画像 URL を渡すと検出された ID の一覧を返す */
+window.__testDetect = function (url) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const c = document.createElement('canvas');
+      c.width = img.width; c.height = img.height;
+      const cx = c.getContext('2d', { willReadFrequently: true });
+      cx.drawImage(img, 0, 0);
+      const ms = detector.detect(cx.getImageData(0, 0, c.width, c.height));
+      resolve(ms.map(m => m.id).sort((a, b) => a - b));
+    };
+    img.onerror = reject;
+    img.src = url;
+  });
+};
+</script>
+</body>
+</html>

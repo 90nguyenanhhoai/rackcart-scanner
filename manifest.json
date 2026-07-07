@@ -1,0 +1,9 @@
+{
+  "name": "ラックカート スキャナー",
+  "short_name": "カート検索",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#111111",
+  "theme_color": "#1a3a6b",
+  "icons": []
+}
